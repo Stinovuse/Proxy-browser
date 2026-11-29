@@ -24,7 +24,7 @@ api.invoke('settings:get').then(c => {
   $('noCache').checked = c.noCache; $('block3p').checked = c.block3p;
   $('timezone').value = c.timezone || 'Asia/Singapore';
   $('browserLang').value = c.browserLang || 'auto';
-  $('googleLogin').value = c.googleLogin || 'chrome';
+  $('googleLogin').value = c.googleLogin || 'chromium';
   tzLocales = c.tzLocales || {};
   $('autoTranslate').checked = c.autoTranslate !== false;
   $('translateTo').value = c.translateTo || 'ru';

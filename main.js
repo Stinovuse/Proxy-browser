@@ -130,7 +130,9 @@ app.commandLine.appendSwitch('dns-prefetch-disable');
 app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('disable-features', 'NetworkPrediction,AutofillServerCommunication,MediaRouter');
 // Загрузка файла несколькими соединениями: через удалённый прокси заметно быстрее
-app.commandLine.appendSwitch('enable-features', 'ParallelDownloading');
+// ParallelDownloading — загрузка несколькими соединениями;
+// HttpsUpgrades — сайты по http:// автоматически открываются по https://, если умеют
+app.commandLine.appendSwitch('enable-features', 'ParallelDownloading,HttpsUpgrades');
 // Кэш на диске не нужен: всё, что сайт мог бы туда положить, не сохраняется
 const NO_CACHE = !cfg || cfg.noCache !== false;
 const BLOCK_3P = !cfg || cfg.block3p !== false;
@@ -641,18 +643,17 @@ function newTab(url = START_URL) {
 // Подмены через DevTools-протокол для страницы, iframe-ов из других процессов и воркеров:
 // часовой пояс, язык (navigator.language, Intl, Accept-Language) и Client Hints
 // (navigator.userAgentData / Sec-CH-UA) как у обычного Google Chrome.
-function uaMetadata() {
+// asChrome=false — честный Chromium (открытая сборка без «Google Chrome» в брендах)
+function uaMetadata(asChrome = true) {
   const major = process.versions.chrome.split('.')[0];
   const full = process.versions.chrome;
+  const b = (v, g) => [
+    ...(asChrome ? [{ brand: 'Google Chrome', version: v }] : []),
+    { brand: 'Chromium', version: v }, { brand: 'Not_A Brand', version: g },
+  ];
   return {
-    brands: [
-      { brand: 'Google Chrome', version: major }, { brand: 'Chromium', version: major },
-      { brand: 'Not_A Brand', version: '24' },
-    ],
-    fullVersionList: [
-      { brand: 'Google Chrome', version: full }, { brand: 'Chromium', version: full },
-      { brand: 'Not_A Brand', version: '24.0.0.0' },
-    ],
+    brands: b(major, '24'),
+    fullVersionList: b(full, '24.0.0.0'),
     fullVersion: full, platform: 'Windows', platformVersion: '19.0.0',
     architecture: 'x86', model: '', mobile: false, bitness: '64', wow64: false,
   };
@@ -670,7 +671,15 @@ function lockInternalPage(wc) {
 const GOOGLE_AUTH_HOSTS = new Set(['accounts.google.com', 'accounts.youtube.com']);
 // Режим входа: 'chrome' — выглядеть как настоящий Google Chrome (по умолчанию),
 // 'firefox' — как Firefox, 'off' — без маскировки
-const GOOGLE_LOGIN = cfg && ['chrome', 'firefox', 'off'].includes(cfg.googleLogin) ? cfg.googleLogin : 'chrome';
+// 'chromium' (по умолчанию) — честный Chromium: Google пускает открытые сборки Chromium,
+//   а выдача себя за Google Chrome без его кодеков/модулей выглядит подозрительно
+// 'chrome' — выглядеть как Google Chrome, 'firefox' — как Firefox, 'off' — как на остальных сайтах
+const GOOGLE_MODES = ['chromium', 'chrome', 'firefox', 'off'];
+const GOOGLE_LOGIN = (() => {
+  const v = cfg && cfg.googleLogin;
+  if (v === 'chrome' && !cfg.googleLoginSet) return 'chromium'; // старый режим по умолчанию
+  return GOOGLE_MODES.includes(v) ? v : 'chromium';
+})();
 function isGoogleAuthUrl(u) {
   try { return GOOGLE_AUTH_HOSTS.has(new URL(u).hostname); } catch { return false; }
 }
@@ -731,7 +740,7 @@ const GOOGLE_CHROME_SHIM = `(() => { try {
   });
   if (!window.chrome) Object.defineProperty(window, 'chrome', { value: c, writable: true, configurable: true, enumerable: true });
 } catch (e) {} })();`;
-const GOOGLE_SHIM = GOOGLE_LOGIN === 'firefox' ? GOOGLE_FF_SHIM : GOOGLE_LOGIN === 'chrome' ? GOOGLE_CHROME_SHIM : null;
+const GOOGLE_SHIM = GOOGLE_LOGIN === 'firefox' ? GOOGLE_FF_SHIM : GOOGLE_LOGIN === 'chrome' ? GOOGLE_CHROME_SHIM : null; // chromium/off — без скриптов
 
 function setupEmulation(wc, initialUrl) {
   const dbg = wc.debugger;
@@ -742,28 +751,41 @@ function setupEmulation(wc, initialUrl) {
     userAgentMetadata: uaMetadata(),
   };
   if (ACCEPT_LANG) uaOverride.acceptLanguage = ACCEPT_LANG;
+  let current = uaOverride;          // меняется на страницах входа Google
+  const children = new Set();        // iframe-ы и воркеры страницы
   const apply = (sid) => Promise.allSettled([
     TIMEZONE !== 'system' ? send('Emulation.setTimezoneOverride', { timezoneId: TIMEZONE }, sid) : null,
     LOCALE ? send('Emulation.setLocaleOverride', { locale: LOCALE }, sid) : null,
-    send('Emulation.setUserAgentOverride', uaOverride, sid),
+    send('Emulation.setUserAgentOverride', current, sid),
     GOOGLE_SHIM ? send('Page.addScriptToEvaluateOnNewDocument', { source: GOOGLE_SHIM }, sid) : null,
     send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sid),
   ]).then(() => { if (sid) send('Runtime.runIfWaitingForDebugger', {}, sid); });
   try { dbg.attach('1.3'); } catch { return; }
   dbg.on('message', (_e, method, params) => {
-    if (method === 'Target.attachedToTarget' && params && params.sessionId) apply(params.sessionId);
+    if (method === 'Target.attachedToTarget' && params && params.sessionId) { children.add(params.sessionId); apply(params.sessionId); }
+    if (method === 'Target.detachedFromTarget' && params && params.sessionId) children.delete(params.sessionId);
   });
   apply(undefined);
 
-  // На страницах входа Google — User-Agent Firefox (без Client Hints, как у настоящего Firefox)
-  let firefoxMode = false;
+  // Страницы входа Google: особое «лицо» браузера (режим из настроек) —
+  // для самой страницы и всех её iframe-ов, чтобы внутри страницы всё совпадало
+  const googleOverride = (() => {
+    if (GOOGLE_LOGIN === 'firefox') {
+      const o = { userAgent: firefoxUA(), platform: 'Win32' };
+      if (ACCEPT_LANG) o.acceptLanguage = ACCEPT_LANG;
+      return o;
+    }
+    if (GOOGLE_LOGIN === 'chromium') return { ...uaOverride, userAgentMetadata: uaMetadata(false) };
+    return null;
+  })();
+  let googleMode = false;
   const setMode = (url) => {
-    const want = GOOGLE_LOGIN === 'firefox' && isGoogleAuthUrl(url);
-    if (want === firefoxMode) return;
-    firefoxMode = want;
-    const o = want ? { userAgent: firefoxUA(), platform: 'Win32' } : uaOverride;
-    if (want && ACCEPT_LANG) o.acceptLanguage = ACCEPT_LANG;
-    send('Emulation.setUserAgentOverride', o);
+    const want = !!googleOverride && isGoogleAuthUrl(url);
+    if (want === googleMode) return;
+    googleMode = want;
+    current = want ? googleOverride : uaOverride;
+    send('Emulation.setUserAgentOverride', current);
+    for (const sid of children) send('Emulation.setUserAgentOverride', current, sid);
   };
   if (initialUrl) setMode(initialUrl);
   wc.on('did-start-navigation', (e, u, inPage, isMainArg) => {
@@ -1281,7 +1303,8 @@ ipcHandle('settings:save', (_e, data) => {
     timezone: (data.timezone === 'system' || TZ_RE.test(data.timezone || '')) ? data.timezone : TZ_DEFAULT,
     tzV2: true,
     browserLang: (data.browserLang === 'system' || LOCALE_RE.test(data.browserLang || '')) ? data.browserLang : 'auto',
-    googleLogin: ['chrome', 'firefox', 'off'].includes(data.googleLogin) ? data.googleLogin : 'chrome',
+    googleLogin: GOOGLE_MODES.includes(data.googleLogin) ? data.googleLogin : 'chromium',
+    googleLoginSet: true,
     autoTranslate: data.autoTranslate !== false,
     translateTo: TR_LANGS.includes(data.translateTo) ? data.translateTo : 'ru',
   };
